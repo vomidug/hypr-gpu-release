@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Hand the NVIDIA card to a VM (vfio-pci) and back on a running Hyprland session.
+#   gpu            status
+#   gpu test       ask Hyprland to let go of the card and take it back; drivers are not touched
+#   gpu vfio       give the card to the VM
+#   gpu host       give it back to Linux
+# The first NVIDIA display device is used; to choose another: sudo GPU=0000:01:00.0 ./gpu vfio
+# How: a "remove"/"add" uevent makes Hyprland (aquamarine >= 0.16) close/reopen the card. The driver is then
+# taken off by unloading its modules (rmmod): the kernel refuses that while anything uses the card, whereas a raw
+# sysfs unbind of a busy NVIDIA card hangs the kernel. Never replace it with a sysfs unbind.
+set -u
+MODS=(nvidia_uvm nvidia_drm nvidia_modeset nvidia)
+SELF=$(readlink -f "$0"); HERE=$(dirname "$SELF"); PCI=/sys/bus/pci/devices
+
+say() { echo "[gpu] $*"; }
+die() { say "ERROR: $*" >&2; exit 1; }
+drv() { [ -L "$PCI/$1/driver" ] && basename "$(readlink "$PCI/$1/driver")" || echo none; }
+
+cmd=${1:-status}
+case $cmd in status|test|vfio|host) ;; *) sed -n '2,7p' "$SELF"; exit 2 ;; esac
+
+if [ -z "${GPU:-}" ]; then
+  for d in "$PCI"/*; do
+    [ "$(cat "$d/vendor")" = 0x10de ] && [[ $(cat "$d/class") == 0x03* ]] && { GPU=$(basename "$d"); break; }
+  done
+fi
+[ -n "${GPU:-}" ] && [ "$(cat "$PCI/$GPU/vendor" 2>/dev/null)" = 0x10de ] || die "no NVIDIA card found"
+D=$PCI/$GPU
+OTHER=(); for d in "${D%.*}".*; do [ "$d" = "$D" ] || OTHER+=("$(basename "$d")"); done # HDMI audio, sometimes USB
+
+status() {
+  local f; say "card $GPU: $(drv "$GPU"), power: $(cat "$D/power_state")"
+  for f in "${OTHER[@]}"; do say "  also on the card: $f ($(drv "$f"))"; done
+}
+[ "$cmd" = status ] && { status; exit 0; }
+
+[ "$(id -u)" = 0 ] || exec sudo "$SELF" "$cmd"
+DUID=${SUDO_UID:-${PKEXEC_UID:-}}; [ -n "$DUID" ] || die "run it from your desktop user, it calls sudo by itself"
+DUSER=$(id -nu "$DUID"); RUN=/run/user/$DUID
+[ -e "$D/iommu_group" ] || die "no IOMMU group: enable the IOMMU in the BIOS and on the kernel command line"
+for t in jq fuser g++ runuser; do command -v $t >/dev/null || die "$t is not installed"; done
+GROUP=$(basename "$(readlink "$D/iommu_group")")
+
+nodes() { # device files that belong to the card
+  local n; for n in "$D"/drm/card* "$D"/drm/renderD*; do [ -e "$n" ] && echo "/dev/dri/$(basename "$n")"; done
+  ls /dev/nvidia* 2>/dev/null | grep -v caps
+}
+holders() { # "pid name" of everything that has the card open
+  local re p; re=$(nodes | paste -sd'|'); [ -n "$re" ] || return 0
+  for p in /proc/[0-9]*; do
+    find "$p/fd" -type l -printf '%l\n' 2>/dev/null | grep -qxE "$re" && echo "${p#/proc/} $(cat "$p/comm" 2>/dev/null): $(find "$p/fd" -type l -printf "%l\n" 2>/dev/null | grep -xE "$re" | sort | uniq -c | tr -s " \n" " ")"
+  done
+}
+uevent() { local c; for c in "$D"/drm/card*; do [ -e "$c/uevent" ] && echo "$1" > "$c/uevent"; done; }
+hy() { # hyprctl as the desktop user
+  local s; s=$(ls -td "$RUN"/hypr/*/ 2>/dev/null | head -1) || return 1
+  runuser -u "$DUSER" -- env XDG_RUNTIME_DIR="$RUN" HYPRLAND_INSTANCE_SIGNATURE="$(basename "$s")" hyprctl "$@"
+}
+plugin() { # Hyprland <= 0.57 leaks the card through its drm-lease object; the plugin next to this script drops it
+  local so
+  hy plugin list | grep -q "gpu-release" && for so in "$RUN"/gpu-release-*.so; do hy plugin unload "$so" >/dev/null 2>&1; done
+  runuser -u "$DUSER" -- "$HERE/build.sh" "$RUN/gpu-release.so" || return 1
+  so=$RUN/gpu-release-$(sha1sum "$RUN/gpu-release.so" | cut -c1-8).so # unique name: dlopen caches by path
+  runuser -u "$DUSER" -- mv "$RUN/gpu-release.so" "$so"; hy plugin load "$so" | grep -q ok
+}
+release() {
+  local c i x; for c in "$D"/drm/card*/card*-*/status; do
+    [ -e "$c" ] && [ "$(cat "$c")" = connected ] && die "a monitor is connected to the NVIDIA card ($(basename "$(dirname "$c")")), unplug it first"
+  done
+  if pgrep -x Hyprland -u "$DUID" >/dev/null; then
+    plugin || die "the gpu-release Hyprland plugin did not build or load"
+    for c in "$D"/drm/card*; do
+      c=/dev/dri/$(basename "$c")
+      hy gpurelease none | grep -q "$c" || continue
+      x=$(hy clients -j | jq -r '[.[]|select(.xwayland)|.class]|unique|join(", ")')
+      [ -n "$x" ] && die "close these X11 programs first, Xwayland has to restart: $x"
+      hy gpurelease "$c" >/dev/null; sleep 1; hy gpurelease xwayland >/dev/null; sleep 2
+    done
+  fi
+  powerd=$(systemctl is-active nvidia-powerd); [ "$powerd" = active ] && systemctl stop nvidia-powerd
+  for c in "$D"/drm/card*; do hy gpurelease hold "/dev/dri/$(basename "$c")" >/dev/null; done
+  say "asking Hyprland to let go of the card"; uevent remove
+  sleep 1; hy gpurelease drop >/dev/null
+  for i in $(seq 20); do sleep 0.5; [ -z "$(holders)" ] && break; done
+}
+reacquire() { uevent add; sleep 2; [ "${powerd:-}" = active ] && systemctl start nvidia-powerd; }
+unload() { # rmmod, not modprobe -r: the latter also tries to remove unrelated dependencies; both refuse busy modules
+  local m; for m in "${MODS[@]}"; do [ ! -d "/sys/module/$m" ] || rmmod "$m" || return 1; done
+}
+
+case $cmd in
+test)
+  [ "$(drv $GPU)" = nvidia ] || die "the card is not on the nvidia driver"
+  say "before:"; holders; release
+  say "after release (should be empty):"; holders
+  say "module use: $(for m in "${MODS[@]}"; do echo -n "$m=$(cat /sys/module/$m/refcnt 2>/dev/null) "; done)"
+  reacquire; say "after taking it back:"; holders; status ;;
+vfio)
+  [ "$(drv $GPU)" = vfio-pci ] && { status; exit 0; }
+  [ "$(drv $GPU)" = nvidia ] || die "unexpected driver: $(drv $GPU)"
+  for f in "${OTHER[@]}"; do
+    case $(drv "$f") in vfio-pci|none) ;; *) die "$f is used by $(drv "$f"), reserve it for vfio-pci at boot first, see the README" ;; esac
+  done
+  release
+  if holders | grep -q Hyprland && ! holders | grep -q /dev/dri/card; then
+    for n in "$D"/drm/renderD*; do hy gpurelease "/dev/dri/$(basename "$n")"; echo; done; sleep 1
+  fi
+  h=$(holders); [ -n "$h" ] && { reacquire; die "still in use, close these and retry:"$'\n'"$h"; }
+  unload || { modprobe nvidia_drm; modprobe nvidia_uvm; reacquire; die "the driver is busy, nothing was changed"; }
+  modprobe vfio-pci
+  for f in "$GPU" "${OTHER[@]}"; do
+    [ "$(drv $f)" = vfio-pci ] && continue
+    echo vfio-pci > /sys/bus/pci/devices/$f/driver_override; echo $f > /sys/bus/pci/drivers_probe
+  done
+  [ "$(drv $GPU)" = vfio-pci ] || die "could not bind vfio-pci, run: gpu host"
+  chown "$DUID" /dev/vfio/$GROUP; status ;;
+host)
+  [ "$(drv $GPU)" = nvidia ] && { status; exit 0; }
+  fuser -s /dev/vfio/$GROUP 2>/dev/null && die "a VM is still using the card, shut it down first"
+  echo > $D/driver_override
+  [ "$(drv $GPU)" = vfio-pci ] && echo $GPU > /sys/bus/pci/drivers/vfio-pci/unbind
+  modprobe nvidia_drm; modprobe nvidia_uvm
+  [ "$(drv $GPU)" = nvidia ] || echo $GPU > /sys/bus/pci/drivers_probe
+  [ "$(drv $GPU)" = nvidia ] || die "the nvidia driver did not take the card, reboot to recover"
+  systemctl start nvidia-powerd 2>/dev/null; status ;;
+esac
